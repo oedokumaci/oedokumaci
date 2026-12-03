@@ -4,11 +4,11 @@ on:
   workflow_call:
     inputs:
       os_version:
-        required: true
+        required: false
         type: string
         default: ubuntu-latest
       python_version:
-        required: true
+        required: false
         type: string
         default: "3.12"
     secrets:
@@ -16,12 +16,12 @@ on:
         required: true
         description: GitHub token with repository write permissions
 
-env:
-  GH_TOKEN: ${{ secrets.GH_TOKEN }}
-
 permissions:
-  contents: write
-  pull-requests: read
+  contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   version-bump:
@@ -29,104 +29,64 @@ jobs:
     runs-on: ${{ inputs.os_version }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GH_TOKEN }}
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ inputs.python_version }}
+          version: "0.13.12"
+          enable-cache: false
 
-      - name: Install dependencies
+      - name: Update project version
+        id: version
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PYTHON_VERSION: ${{ inputs.python_version }}
         run: |
-          python -m pip install --upgrade pip
-          pip install toml
-
-      - name: Determine version bump type
-        id: bump-type
-        run: |
-          python - <<EOF
+          uv run --no-config --no-project --isolated --python "$PYTHON_VERSION" --with tomlkit==0.13.3 python -I - <<'PY'
           import os
-
-          pr_title = '${{ github.event.pull_request.title }}'.casefold()
-          
-          if pr_title.startswith(('major', 'breaking')):
-              bump_type = 'major'
-          elif pr_title.startswith('feat'):
-              bump_type = 'minor'
-          else:
-              bump_type = 'patch'
-          
-          # Write to GITHUB_OUTPUT
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"bump={bump_type}\n")
-          EOF
-
-      - name: Bump version
-        id: bump-version
-        run: |
-          python - <<EOF
           import re
-          import os
-          
-          # Read the entire file
-          with open('pyproject.toml', 'r') as f:
-              content = f.read()
-          
-          # Extract current version with 'version' keyword
-          version_match = re.search(r'version\s*=\s*"([^"]+)"', content)
-          current_version = version_match.group(1)
-          major, minor, patch = map(int, current_version.split('.'))
-          
-          # Determine new version
-          bump_type = '${{ steps.bump-type.outputs.bump }}'
-          if bump_type == 'major':
-              major += 1
-              minor = 0
-              patch = 0
-          elif bump_type == 'minor':
-              minor += 1
-              patch = 0
+          from pathlib import Path
+          import tomlkit
+
+          path = Path("pyproject.toml")
+          document = tomlkit.parse(path.read_bytes().decode("utf-8"))
+          project = document["project"]
+          version = project["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Expected project.version in major.minor.patch format")
+          major, minor, patch = map(int, version.split("."))
+          title = os.environ["PR_TITLE"].casefold()
+          if title.startswith(("major", "breaking")):
+              major, minor, patch = major + 1, 0, 0
+          elif title.startswith("feat"):
+              minor, patch = minor + 1, 0
           else:
               patch += 1
-          
           new_version = f"{major}.{minor}.{patch}"
-          
-          # Replace version line while preserving 'version' keyword
-          new_content = re.sub(
-              r'version\s*=\s*"[^"]+"',
-              f'version = "{new_version}"',
-              content
-          )
-          
-          # Write back to file
-          with open('pyproject.toml', 'w') as f:
-              f.write(new_content)
-          
-          # Save new version to GITHUB_OUTPUT
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f"new_version={new_version}\n")
-          EOF
+          project["version"] = new_version
+          path.write_bytes(tomlkit.dumps(document).encode("utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"number={new_version}", file=output)
+          PY
 
-      - name: Commit and push changes
+      - name: Publish version commit and tag
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          VERSION: ${{ steps.version.outputs.number }}
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add pyproject.toml
-          git commit -m "build: bump version to ${{ steps.bump-version.outputs.new_version }}"
-          git tag "v${{ steps.bump-version.outputs.new_version }}"
-          git push
-          git push --tags
+          git add -- pyproject.toml
+          git commit -m "build: bump version to $VERSION"
+          git tag "v$VERSION"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push --atomic origin \
+            "HEAD:refs/heads/$BASE_BRANCH" "refs/tags/v$VERSION"
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "v${{ steps.bump-version.outputs.new_version }}"
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-          make_latest: true
+      - name: Create release
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          VERSION: ${{ steps.version.outputs.number }}
+        run: gh release create "v$VERSION" --verify-tag --generate-notes --latest

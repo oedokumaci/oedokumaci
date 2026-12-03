@@ -4,11 +4,11 @@ on:
   workflow_call:
     inputs:
       os_version:
-        required: true
+        required: false
         type: string
         default: ubuntu-latest
       python_version:
-        required: true
+        required: false
         type: string
         default: "3.12"
       integration:
@@ -23,23 +23,23 @@ on:
       GH_TOKEN:
         required: false
 
-env:
-  GH_TOKEN: ${{ secrets.GH_TOKEN }}
+permissions:
+  contents: read
 
 jobs:
   tests:
     runs-on: ${{ inputs.os_version }}
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Set up Python ${{ inputs.python_version }}
-      uses: actions/setup-python@main
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python_version }}
-    - name: Preview GitHub Token
-      run: echo $GH_TOKEN | sha256sum | cut -c 1-10
     - name: Set up PDM
-      uses: pdm-project/setup-pdm@main
+      uses: pdm-project/setup-pdm@544d7237314ee09c256785bd360f6b30add38b37 # v4.6
       with:
         python-version: ${{ inputs.python_version }}
     - name: Install dependencies
